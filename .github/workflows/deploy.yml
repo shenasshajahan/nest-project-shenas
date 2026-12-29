@@ -1,82 +1,169 @@
-name: Deploy Appointly
+name: Build & Deploy Appointly to AWS (ECR + EC2)
 
 on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - ".gitignore"
   workflow_dispatch:
 
+# Never run two deploys at once; a newer push waits for the running one.
 concurrency:
-  group: deploy-main
-  cancel-in-progress: true
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  FRONTEND_REPOSITORY: appointly-frontend
+  BACKEND_REPOSITORY: appointly-backend
+  IMAGE_TAG: ${{ github.sha }}
+  DEPLOY_DIR: /home/ubuntu/appointly-app
 
 jobs:
-  ci:
-    name: Build & Verify
+  build:
+    name: Build & push ${{ matrix.service }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - service: frontend
+            context: ./client
+            repository: appointly-frontend
+          - service: backend
+            context: ./server
+            repository: appointly-backend
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          node-version: "20"
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
 
-      - name: Install backend dependencies
-        run: npm install --prefix server --omit=dev
+      - name: Ensure ECR repository exists
+        run: |
+          aws ecr describe-repositories --repository-names "${{ matrix.repository }}" >/dev/null 2>&1 \
+            || aws ecr create-repository \
+                 --repository-name "${{ matrix.repository }}" \
+                 --image-scanning-configuration scanOnPush=true >/dev/null
 
-      - name: Syntax-check backend
-        run: node --check server/server.js
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Install frontend dependencies
-        run: npm install --prefix client
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Build frontend
-        env:
-          VITE_API_URL: ${{ vars.VITE_API_URL }}
-        run: npm run build --prefix client
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repository }}:${{ env.IMAGE_TAG }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repository }}:latest
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
   deploy:
-    name: Deploy to VPS (PM2 + Nginx)
-    needs: ci
-    if: github.ref == 'refs/heads/main'
+    name: Deploy to EC2
+    needs: build
     runs-on: ubuntu-latest
+    environment: production
 
     steps:
-      - name: Deploy over SSH
-        uses: appleboy/ssh-action@v1.0.3
-        env:
-          APP_DIR: ${{ secrets.SERVER_APP_DIR }}
-          VITE_API_URL: ${{ vars.VITE_API_URL }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USER }}
-          key: ${{ secrets.SERVER_SSH_KEY }}
-          port: ${{ secrets.SERVER_PORT || 22 }}
-          envs: APP_DIR,VITE_API_URL
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # The runner fetches a short-lived (12h) ECR token and hands it to the
+      # server, so the EC2 instance needs neither the AWS CLI nor AWS keys.
+      - name: Get ECR registry and login token
+        id: ecr
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          PASSWORD=$(aws ecr get-login-password --region "$AWS_REGION")
+          echo "::add-mask::$PASSWORD"
+          echo "registry=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com" >> "$GITHUB_OUTPUT"
+          echo "password=$PASSWORD" >> "$GITHUB_OUTPUT"
+
+      - name: Copy compose file to EC2
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME || 'ubuntu' }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: docker-compose.prod.yml
+          target: ${{ env.DEPLOY_DIR }}
+
+      - name: Deploy on EC2
+        uses: appleboy/ssh-action@v1
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          ECR_PASSWORD: ${{ steps.ecr.outputs.password }}
+          CLIENT_ORIGIN: ${{ secrets.CLIENT_ORIGIN }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI || 'mongodb://mongodb:27017/appointment_booking' }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME || 'ubuntu' }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: ECR_REGISTRY,ECR_PASSWORD,FRONTEND_REPOSITORY,BACKEND_REPOSITORY,IMAGE_TAG,DEPLOY_DIR,CLIENT_ORIGIN,MONGODB_URI
+          command_timeout: 15m
           script: |
             set -euo pipefail
+            cd "$DEPLOY_DIR"
 
-            cd "$APP_DIR"
-            git fetch origin main
-            git checkout main
-            git pull --ff-only origin main
-
-            npm install --prefix server --omit=dev
-            npm install --prefix client
-
-            if [ -n "${VITE_API_URL:-}" ]; then
-              VITE_API_URL="$VITE_API_URL" npm run build --prefix client
-            else
-              npm run build --prefix client
+            # Install Docker + Compose plugin on first run (Ubuntu)
+            if ! command -v docker >/dev/null 2>&1 || ! sudo docker compose version >/dev/null 2>&1; then
+              echo "Installing Docker..."
+              sudo apt-get update -y
+              sudo apt-get install -y docker.io docker-compose-v2
+              sudo systemctl enable --now docker
             fi
 
-            pm2 restart appointly-api --update-env || pm2 start server/server.js --name appointly-api
-            pm2 save
-
-            if command -v nginx >/dev/null 2>&1; then
-              sudo nginx -t
-              sudo systemctl reload nginx
+            if [ -z "$CLIENT_ORIGIN" ]; then
+              echo "ERROR: CLIENT_ORIGIN secret is not set in GitHub."
+              exit 1
             fi
+
+            # Regenerated on every deploy from GitHub secrets; read by docker-compose.prod.yml
+            umask 077
+            {
+              printf 'ECR_REGISTRY=%s\n' "$ECR_REGISTRY"
+              printf 'FRONTEND_REPOSITORY=%s\n' "$FRONTEND_REPOSITORY"
+              printf 'BACKEND_REPOSITORY=%s\n' "$BACKEND_REPOSITORY"
+              printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG"
+              printf "CLIENT_ORIGIN='%s'\n" "$CLIENT_ORIGIN"
+              printf "MONGODB_URI='%s'\n" "$MONGODB_URI"
+            } > .env
+
+            echo "$ECR_PASSWORD" | sudo docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+            sudo docker compose -f docker-compose.prod.yml pull
+            sudo docker compose -f docker-compose.prod.yml up -d --remove-orphans --wait --wait-timeout 180
+
+            sudo docker logout "$ECR_REGISTRY"
+            sudo docker image prune -af --filter "until=168h" || true
+
+            # Smoke test: frontend container -> backend -> MongoDB, then through host Nginx
+            curl -fsS http://127.0.0.1:3000/api/health
+            echo
+            curl -fsS http://127.0.0.1/api/health || echo "WARNING: host Nginx on :80 is not proxying to 127.0.0.1:3000"
+            echo
+            sudo docker compose -f docker-compose.prod.yml ps
