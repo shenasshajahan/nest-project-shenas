@@ -1,0 +1,82 @@
+name: Deploy Appointly
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Build & Verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install backend dependencies
+        run: npm install --prefix server --omit=dev
+
+      - name: Syntax-check backend
+        run: node --check server/server.js
+
+      - name: Install frontend dependencies
+        run: npm install --prefix client
+
+      - name: Build frontend
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+        run: npm run build --prefix client
+
+  deploy:
+    name: Deploy to VPS (PM2 + Nginx)
+    needs: ci
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          APP_DIR: ${{ secrets.SERVER_APP_DIR }}
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          envs: APP_DIR,VITE_API_URL
+          script: |
+            set -euo pipefail
+
+            cd "$APP_DIR"
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+
+            npm install --prefix server --omit=dev
+            npm install --prefix client
+
+            if [ -n "${VITE_API_URL:-}" ]; then
+              VITE_API_URL="$VITE_API_URL" npm run build --prefix client
+            else
+              npm run build --prefix client
+            fi
+
+            pm2 restart appointly-api --update-env || pm2 start server/server.js --name appointly-api
+            pm2 save
+
+            if command -v nginx >/dev/null 2>&1; then
+              sudo nginx -t
+              sudo systemctl reload nginx
+            fi
